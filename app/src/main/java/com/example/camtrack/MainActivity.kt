@@ -20,6 +20,7 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -29,6 +30,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -163,6 +165,8 @@ fun CamTrackApp(cameraExecutor: ExecutorService, lifecycleOwner: LifecycleOwner)
     val keypoints by keypointsFlow.collectAsState()
     val bitmapSizeFlow = remember { MutableStateFlow(480 to 640) }
     val bitmapSize by bitmapSizeFlow.collectAsState()
+    val perfFlow = remember { MutableStateFlow("") }
+    val perf by perfFlow.collectAsState()
 
     val poseLandmarker = remember {
         fun build(delegate: Delegate) = PoseLandmarker.createFromOptions(context,
@@ -188,8 +192,11 @@ fun CamTrackApp(cameraExecutor: ExecutorService, lifecycleOwner: LifecycleOwner)
             val bytes = context.assets.open("dog-pose-best.onnx").readBytes()
             OrtEnvironment.getEnvironment().createSession(bytes,
                 OrtSession.SessionOptions().apply {
-                    runCatching { addNnapi() }
-                        .onFailure { Log.w("CamTrack", "NNAPI unavailable, using CPU") }
+                    // NNAPI can't run the whole YOLOv8 graph, so it partitions and
+                    // bounces tensors CPU<->NNAPI every frame -> ~200ms. Optimized
+                    // CPU (MLAS, multi-threaded) is much faster for this model.
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    setIntraOpNumThreads(4)
                 }
             )
         }.onFailure { Log.e("CamTrack", "ONNX init: ${it.message}") }.getOrNull()
@@ -218,6 +225,10 @@ fun CamTrackApp(cameraExecutor: ExecutorService, lifecycleOwner: LifecycleOwner)
         var lastMode = mode
         val maxStaleFrames = 5
 
+        // Perf instrumentation: inference latency + smoothed end-to-end fps.
+        var lastFrameNs = 0L
+        var fpsEma = 0f
+
         analysis.setAnalyzer(cameraExecutor) { proxy ->
             val rotation = proxy.imageInfo.rotationDegrees
             var bmp = proxy.toBitmap()
@@ -233,10 +244,13 @@ fun CamTrackApp(cameraExecutor: ExecutorService, lifecycleOwner: LifecycleOwner)
                 lastKeypoints = emptyList(); staleFrames = 0; lastMode = mode
             }
 
+            val t0 = System.nanoTime()
             val fresh = when (mode) {
                 TrackingMode.HUMAN -> runHumanInference(poseLandmarker, bmp)
                 TrackingMode.DOG   -> ortSession?.let { runDogInference(it, bmp) } ?: emptyList()
             }
+            val inferMs = (System.nanoTime() - t0) / 1_000_000.0
+
             keypointsFlow.value = if (fresh.isNotEmpty()) {
                 lastKeypoints = fresh; staleFrames = 0; fresh
             } else if (staleFrames < maxStaleFrames) {
@@ -244,6 +258,16 @@ fun CamTrackApp(cameraExecutor: ExecutorService, lifecycleOwner: LifecycleOwner)
             } else {
                 lastKeypoints = emptyList(); emptyList()
             }
+
+            val nowNs = System.nanoTime()
+            if (lastFrameNs != 0L) {
+                val inst = 1e9f / (nowNs - lastFrameNs)
+                fpsEma = if (fpsEma == 0f) inst else fpsEma * 0.9f + inst * 0.1f
+            }
+            lastFrameNs = nowNs
+            perfFlow.value = "%d×%d · %.0f ms · %.1f fps"
+                .format(bmp.width, bmp.height, inferMs, fpsEma)
+
             proxy.close()
         }
 
@@ -255,6 +279,19 @@ fun CamTrackApp(cameraExecutor: ExecutorService, lifecycleOwner: LifecycleOwner)
 
     Box(Modifier.fillMaxSize()) {
         AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+
+        // Perf readout (inference ms + fps), top-left like the web app's ?debug.
+        Text(
+            text = perf,
+            color = Color(0xFF00FF66),
+            fontSize = 13.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(top = 48.dp, start = 12.dp)
+                .background(Color(0x88000000))
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+        )
 
         Canvas(modifier = Modifier.fillMaxSize()) {
             val (bmpW, bmpH) = bitmapSize
