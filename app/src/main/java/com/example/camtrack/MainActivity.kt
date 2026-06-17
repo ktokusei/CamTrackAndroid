@@ -36,6 +36,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
 import kotlinx.coroutines.Dispatchers
@@ -164,16 +165,22 @@ fun CamTrackApp(cameraExecutor: ExecutorService, lifecycleOwner: LifecycleOwner)
     val bitmapSize by bitmapSizeFlow.collectAsState()
 
     val poseLandmarker = remember {
-        runCatching {
-            PoseLandmarker.createFromOptions(context,
-                PoseLandmarker.PoseLandmarkerOptions.builder()
-                    .setBaseOptions(BaseOptions.builder()
-                        .setModelAssetPath("pose_landmarker_lite.task").build())
-                    .setRunningMode(RunningMode.IMAGE)
-                    .setNumPoses(1)
-                    .build()
-            )
-        }.onFailure { Log.e("CamTrack", "MediaPipe init: ${it.message}") }.getOrNull()
+        fun build(delegate: Delegate) = PoseLandmarker.createFromOptions(context,
+            PoseLandmarker.PoseLandmarkerOptions.builder()
+                .setBaseOptions(BaseOptions.builder()
+                    .setModelAssetPath("pose_landmarker_lite.task")
+                    .setDelegate(delegate)        // run on the phone GPU
+                    .build())
+                .setRunningMode(RunningMode.IMAGE)
+                .setNumPoses(1)
+                .build()
+        )
+        // Prefer GPU; fall back to CPU if GPU delegate init fails on this device.
+        runCatching { build(Delegate.GPU) }
+            .onFailure { Log.w("CamTrack", "MediaPipe GPU delegate failed, using CPU: ${it.message}") }
+            .recoverCatching { build(Delegate.CPU) }
+            .onFailure { Log.e("CamTrack", "MediaPipe init: ${it.message}") }
+            .getOrNull()
     }
 
     val ortSession = remember {
